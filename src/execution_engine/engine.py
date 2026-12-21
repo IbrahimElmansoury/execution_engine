@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
-from enum import Enum, StrEnum
+from enum import Enum
 from pathlib import Path
 from uuid import uuid4
 
 from execution_engine.docker_runtime import DockerRuntime
+from execution_engine.environments import (
+    EnvironmentRegistry,
+    EnvironmentSpec,
+    ReadyCheck,
+    ToolCategory,
+    builtin_environments,
+)
 from execution_engine.policies import (
     CommandPolicy,
     DEFAULT_COMMAND_POLICIES,
@@ -21,6 +29,7 @@ from execution_engine.policies import (
 from execution_engine.sessions import (
     ExecutionSessionInfo,
     RuntimeSessionManager,
+    SessionError,
     SessionStatus,
     SessionUnavailableError,
 )
@@ -30,19 +39,6 @@ from execution_engine.workspace import WorkspaceInfo, WorkspaceManager, staged_w
 class ExecutionEnvironment(str, Enum):
     PYTHON_314 = "python-3.14"
     SPRING_JDK21 = "spring-jdk21"
-
-
-class ToolCategory(StrEnum):
-    RUNTIME = "runtime"
-    PACKAGE_MANAGER = "package_manager"
-    TESTING = "testing"
-    BUILD = "build"
-    CODE_QUALITY = "code_quality"
-    TYPE_CHECKING = "type_checking"
-    SECURITY = "security"
-    AUTOMATION = "automation"
-    PERFORMANCE = "performance"
-    DIAGNOSTICS = "diagnostics"
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +51,7 @@ class ToolAvailability:
 
 @dataclass(frozen=True, slots=True)
 class EnvironmentInspection:
-    environment: ExecutionEnvironment
+    environment: ExecutionEnvironment | str
     image_ref: str
     tools: tuple[ToolAvailability, ...]
 
@@ -92,7 +88,7 @@ class SessionInspection:
 @dataclass(frozen=True, slots=True)
 class ExecutionReport:
     execution_id: str
-    environment: ExecutionEnvironment
+    environment: ExecutionEnvironment | str
     profile: ExecutionProfile
     image_ref: str
     command: tuple[str, ...]
@@ -109,6 +105,48 @@ class ExecutionReport:
         return self.exit_code == 0 and not self.timed_out
 
 
+_BUILTINS = builtin_environments()
+
+
+class ProcessError(SessionError):
+    """A background process could not be started, stopped or became ready."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessStatus:
+    name: str
+    running: bool
+
+
+_PROCESS_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,30}")
+_PROCESS_DIR = "/tmp/.nextcommit-proc"  # tmpfs: gone with the container
+
+# Every script receives user data only as positional parameters, never as source.
+_START_SCRIPT = f"""
+n=$1; shift; d={_PROCESS_DIR}
+mkdir -p "$d" || exit 1
+ulimit -f 65536 2>/dev/null
+if command -v setsid >/dev/null 2>&1; then set -- setsid "$@"; fi
+( exec "$@" </dev/null >>"$d/$n.log" 2>&1 ) &
+echo $! >"$d/$n.pid"
+"""
+_STATUS_SCRIPT = f"""
+p=$(cat "{_PROCESS_DIR}/$1.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+"""
+_STOP_SCRIPT = f"""
+p=$(cat "{_PROCESS_DIR}/$1.pid" 2>/dev/null) || exit 0
+[ -n "$p" ] || exit 0
+kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null
+i=0
+while kill -0 "$p" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null
+exit 0
+"""
+_LOG_SCRIPT = f"""
+tail -c "$2" "{_PROCESS_DIR}/$1.log" 2>/dev/null; exit 0
+"""
+
+
 class ExecutionEngine:
     """Orchestrate workspaces, isolated Docker sessions and command execution.
 
@@ -117,41 +155,13 @@ class ExecutionEngine:
     ``execute_in_session`` for subsequent commands.
     """
 
+    # Built-in environments, kept for backward compatibility. Use
+    # ``ExecutionEngine.environments`` to see (and extend) the live registry.
     IMAGE_REGISTRY = {
-        ExecutionEnvironment.PYTHON_314: "nextcommit/python-runner:3.14",
-        ExecutionEnvironment.SPRING_JDK21: "nextcommit/spring-runner:jdk21",
+        ExecutionEnvironment(key): _BUILTINS.get(key).image_ref for key in _BUILTINS.keys()
     }
-
     TOOL_CATALOG = {
-        ExecutionEnvironment.PYTHON_314: {
-            "python": ToolCategory.RUNTIME,
-            "pip": ToolCategory.PACKAGE_MANAGER,
-            "uv": ToolCategory.PACKAGE_MANAGER,
-            "poetry": ToolCategory.PACKAGE_MANAGER,
-            "pipenv": ToolCategory.PACKAGE_MANAGER,
-            "pdm": ToolCategory.PACKAGE_MANAGER,
-            "pytest": ToolCategory.TESTING,
-            "coverage": ToolCategory.TESTING,
-            "mutmut": ToolCategory.TESTING,
-            "ruff": ToolCategory.CODE_QUALITY,
-            "flake8": ToolCategory.CODE_QUALITY,
-            "pylint": ToolCategory.CODE_QUALITY,
-            "mypy": ToolCategory.TYPE_CHECKING,
-            "bandit": ToolCategory.SECURITY,
-            "tox": ToolCategory.AUTOMATION,
-            "nox": ToolCategory.AUTOMATION,
-            "locust": ToolCategory.PERFORMANCE,
-        },
-        ExecutionEnvironment.SPRING_JDK21: {
-            "java": ToolCategory.RUNTIME,
-            "javac": ToolCategory.RUNTIME,
-            "mvn": ToolCategory.BUILD,
-            "gradle": ToolCategory.BUILD,
-            "jcmd": ToolCategory.DIAGNOSTICS,
-            "jstack": ToolCategory.DIAGNOSTICS,
-            "jmap": ToolCategory.DIAGNOSTICS,
-            "jfr": ToolCategory.DIAGNOSTICS,
-        },
+        ExecutionEnvironment(key): dict(_BUILTINS.get(key).tools) for key in _BUILTINS.keys()
     }
 
     DISCOVERY_COMMAND = """
@@ -170,24 +180,39 @@ done
         workspace_manager: WorkspaceManager | None = None,
         *,
         max_active_sessions: int = 8,
+        environments: EnvironmentRegistry | None = None,
     ):
         self._runtime = runtime or DockerRuntime()
         self._workspace_manager = workspace_manager or WorkspaceManager()
+        self._environments = environments if environments is not None else builtin_environments()
         self._session_manager = RuntimeSessionManager(
             runtime=self._runtime,
             workspace_manager=self._workspace_manager,
-            image_registry=self.IMAGE_REGISTRY,
+            environments=self._environments,
             default_session_policies=DEFAULT_SESSION_POLICIES,
             max_active_sessions=max_active_sessions,
         )
         self._closed = False
 
+    @property
+    def environments(self) -> EnvironmentRegistry:
+        """The trusted registry of environment specs this engine can start."""
+        return self._environments
+
+    def _spec(self, value: ExecutionEnvironment | str) -> EnvironmentSpec:
+        return self._environments.get(value)
+
     @staticmethod
-    def _environment(value: ExecutionEnvironment | str) -> ExecutionEnvironment:
+    def _report_environment(key: str) -> ExecutionEnvironment | str:
         try:
-            return ExecutionEnvironment(value)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"Unsupported execution environment: {value}") from exc
+            return ExecutionEnvironment(key)
+        except ValueError:
+            return key
+
+    def shared_cache_path(self, environment: ExecutionEnvironment | str, name: str) -> Path:
+        """Host directory of a read-only shared cache, for trusted operators to populate."""
+        spec = self._spec(environment)
+        return self._workspace_manager.shared_cache_path(spec.key, name)
 
     @staticmethod
     def _profile(value: ExecutionProfile | str) -> ExecutionProfile:
@@ -230,11 +255,11 @@ done
     ) -> ExecutionSessionInfo:
         """Create a persistent container attached to an existing workspace."""
         self._ensure_open()
-        resolved_environment = self._environment(environment)
+        spec = self._spec(environment)
         resolved_profile = self._profile(profile)
         return self._session_manager.create_session(
             workspace_id=workspace_id,
-            environment=resolved_environment.value,
+            environment=spec.key,
             profile=resolved_profile,
             session_policy=session_policy,
         )
@@ -293,7 +318,7 @@ done
 
         return ExecutionReport(
             execution_id=uuid4().hex,
-            environment=self._environment(session.environment),
+            environment=self._report_environment(session.environment),
             profile=session.profile,
             image_ref=session.image_ref,
             command=tuple(command),
@@ -305,6 +330,126 @@ done
             output_truncated=result.output_truncated,
             session_id=session_id,
         )
+
+    # ------------------------------------------------------------------
+    # Network phases and background processes
+    # ------------------------------------------------------------------
+
+    def lock_network(self, session_id: str) -> ExecutionSessionInfo:
+        """End a session's setup phase by removing its outbound network access.
+
+        Typical flow for a trusted orchestrator::
+
+            policy = replace(DEFAULT_SESSION_POLICIES[BUILD], setup_network_enabled=True)
+            session = engine.create_session(ws, env, session_policy=policy)
+            engine.execute_in_session(session.session_id, ["uv", "sync"])   # network on
+            engine.lock_network(session.session_id)                          # network off
+            engine.execute_in_session(session.session_id, ["pytest", "-q"])  # offline
+
+        The decision to enable setup networking belongs to the backend, never
+        to an LLM.
+        """
+        self._ensure_open()
+        return self._session_manager.lock_network(session_id)
+
+    @staticmethod
+    def _process_name(name: str) -> str:
+        if not isinstance(name, str) or not _PROCESS_NAME_RE.fullmatch(name):
+            raise ValueError("Process name must match [a-z][a-z0-9-]{0,30}.")
+        return name
+
+    def process_status(self, session_id: str, name: str) -> ProcessStatus:
+        """Whether a background process started with ``start_process`` is alive."""
+        name = self._process_name(name)
+        report = self.execute_in_session(
+            session_id,
+            ["sh", "-c", _STATUS_SCRIPT, "nextcommit-proc", name],
+            command_policy=CommandPolicy(timeout_seconds=10, max_output_bytes=4_096),
+        )
+        return ProcessStatus(name=name, running=report.exit_code == 0)
+
+    def start_process(
+        self,
+        session_id: str,
+        name: str,
+        command: list[str],
+        *,
+        cwd: str = ".",
+        environment: dict[str, str] | None = None,
+    ) -> ProcessStatus:
+        """Start a long-running process (for example the application under test).
+
+        The process keeps running between ``execute_in_session`` calls until
+        ``stop_process`` or until the session ends. Output goes to a bounded
+        log file; read it with ``process_logs``. The process dies with its
+        container, including when any command times out.
+        """
+        name = self._process_name(name)
+        if self.process_status(session_id, name).running:
+            raise ProcessError(f"Process already running: {name}")
+        report = self.execute_in_session(
+            session_id,
+            ["sh", "-c", _START_SCRIPT, "nextcommit-proc", name, *command],
+            command_policy=CommandPolicy(timeout_seconds=15, max_output_bytes=16_384),
+            cwd=cwd,
+            environment=environment,
+        )
+        if not report.success:
+            raise ProcessError(f"Could not start process {name}: {report.stderr.strip()}")
+        return ProcessStatus(name=name, running=self.process_status(session_id, name).running)
+
+    def stop_process(self, session_id: str, name: str) -> ProcessStatus:
+        name = self._process_name(name)
+        self.execute_in_session(
+            session_id,
+            ["sh", "-c", _STOP_SCRIPT, "nextcommit-proc", name],
+            command_policy=CommandPolicy(timeout_seconds=15, max_output_bytes=4_096),
+        )
+        return self.process_status(session_id, name)
+
+    def process_logs(self, session_id: str, name: str, *, tail_bytes: int = 16_384) -> str:
+        """Return the last ``tail_bytes`` of a background process's output."""
+        name = self._process_name(name)
+        if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or not 0 < tail_bytes <= 1_048_576:
+            raise ValueError("tail_bytes must be between 1 and 1048576.")
+        report = self.execute_in_session(
+            session_id,
+            ["sh", "-c", _LOG_SCRIPT, "nextcommit-proc", name, str(tail_bytes)],
+            command_policy=CommandPolicy(timeout_seconds=10, max_output_bytes=tail_bytes + 1_024),
+        )
+        return report.stdout
+
+    def wait_until_ready(
+        self,
+        session_id: str,
+        check: ReadyCheck,
+        *,
+        process: str | None = None,
+    ) -> None:
+        """Poll ``check`` inside the session until it succeeds or times out.
+
+        If ``process`` is given, fail early (with its log tail) when that
+        process exits before becoming ready.
+        """
+        if not isinstance(check, ReadyCheck):
+            raise ValueError("check must be a ReadyCheck.")
+        if process is not None:
+            process = self._process_name(process)
+        deadline = time.monotonic() + check.timeout_seconds
+        while True:
+            report = self.execute_in_session(
+                session_id,
+                list(check.command),
+                command_policy=CommandPolicy(timeout_seconds=10, max_output_bytes=16_384),
+            )
+            if report.exit_code == 0:
+                return
+            if process is not None and not self.process_status(session_id, process).running:
+                tail = self.process_logs(session_id, process, tail_bytes=4_096).strip()
+                raise ProcessError(f"Process {process} exited before it was ready:\n{tail}")
+            if time.monotonic() + check.interval_seconds >= deadline:
+                raise ProcessError(f"Not ready after {check.timeout_seconds:g} seconds.")
+            time.sleep(check.interval_seconds)
 
     def cleanup_expired_sessions(self) -> tuple[ExecutionSessionInfo, ...]:
         """Terminate sessions whose idle or absolute lifetime has elapsed.
@@ -351,12 +496,12 @@ done
         ``execute_in_session``.
         """
         self._ensure_open()
-        resolved_environment = self._environment(environment)
+        spec = self._spec(environment)
         resolved_profile = self._profile(profile)
         if workspace_id is not None and submission_path is not None:
             raise ValueError("Provide workspace_id or submission_path, not both.")
         policy: ExecutionPolicy = DEFAULT_POLICIES[resolved_profile]
-        image_ref = self.IMAGE_REGISTRY[resolved_environment]
+        image_ref = spec.image_ref
         started_at = time.monotonic()
 
         if workspace_id is not None:
@@ -387,7 +532,7 @@ done
 
         return ExecutionReport(
             execution_id=uuid4().hex,
-            environment=resolved_environment,
+            environment=self._report_environment(spec.key),
             profile=resolved_profile,
             image_ref=image_ref,
             command=tuple(command),
@@ -425,10 +570,16 @@ done
         environment: ExecutionEnvironment | str,
     ) -> EnvironmentInspection:
         """Inspect tools baked into an image using a one-shot container."""
-        resolved_environment = self._environment(environment)
-        catalog = self.TOOL_CATALOG[resolved_environment]
+        spec = self._spec(environment)
+        catalog = dict(spec.tools)
+        if not catalog:
+            return EnvironmentInspection(
+                environment=self._report_environment(spec.key),
+                image_ref=spec.image_ref,
+                tools=(),
+            )
         report = self.execute(
-            environment=resolved_environment,
+            environment=spec.key,
             command=[
                 "sh",
                 "-c",
@@ -441,8 +592,8 @@ done
         if not report.success:
             raise RuntimeError(f"Environment inspection failed: {report.stderr}")
         return EnvironmentInspection(
-            environment=resolved_environment,
-            image_ref=self.IMAGE_REGISTRY[resolved_environment],
+            environment=self._report_environment(spec.key),
+            image_ref=spec.image_ref,
             tools=self._parse_discovery_output(report.stdout, catalog),
         )
 
@@ -453,8 +604,9 @@ done
             raise SessionUnavailableError(
                 f"Execution session is not running (status={session.status.value})."
             )
-        environment = self._environment(session.environment)
-        catalog = self.TOOL_CATALOG[environment]
+        catalog = dict(self._spec(session.environment).tools)
+        if not catalog:
+            return SessionInspection(session=session, tools=())
         report = self.execute_in_session(
             session_id,
             ["sh", "-c", self.DISCOVERY_COMMAND, "sh", *list(catalog)],

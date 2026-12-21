@@ -27,6 +27,12 @@ The Engine is designed to reduce risk when executing repository code. It is not,
 6. **No multi-process coordinator is included.** Do not point multiple independent Engine processes at the same state directory. Use one process or add a shared transactional session/workspace coordinator.
 7. **Filesystem access is a separate boundary.** The Engine should receive only a trusted workspace ID. Never accept arbitrary host paths from MCP tool arguments or expose the host path stored in WorkspaceManager.
 
+8. **Setup networking is a deliberate hole.** `setup_network_enabled=True` gives student code outbound access until `lock_network`. Only the backend may set it. Egress filtering (proxy/mirror, blocking metadata and private ranges) is the operator's job; the Engine does not enforce an allowlist.
+9. **Environment specs are trusted input.** Never construct `EnvironmentSpec`/`ServiceSpec` from student-controlled files or from LLM output. A spec chooses images, env vars and mounts.
+10. **Caches.** Workspace caches are private and quota-limited. Shared caches are mounted read-only; populating them is an operator action. Do not mount a writable cache shared between students.
+11. **Sidecars run unprivileged** (cap_drop ALL, no-new-privileges, no host mounts or published ports) but share the private network with student code, so use throwaway credentials. Images that need extra privileges (for example some database images) may need `user`/`tmpfs` overrides in their `ServiceSpec`.
+12. **Not yet verified on a real Docker daemon:** phase switching, internal networks, sidecar hardening, process-group kill and cache ownership are covered by unit tests with a fake Docker client only. Run the integration suite on the target host before relying on them.
+
 ## Recommended production posture
 
 - Dedicated worker host/VM or isolated worker pool.

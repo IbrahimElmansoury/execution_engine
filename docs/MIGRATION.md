@@ -65,3 +65,8 @@ for an offline follow-up session pattern.
   `close(preserve_sessions=True)` only after the server has stopped accepting
   work and drained in-flight requests; a restart during a command is treated as
   an uncertain result and that session is terminated during recovery.
+
+## Migrating to 0.3.0
+
+No code changes are required. Optional: register an `EnvironmentSpec` instead of extending the enum, use `setup_network_enabled` + `lock_network` instead of creating a second network-disabled session after dependency installation, and use caches instead of `/tmp`. `ExecutionEnvironment.TOOL_CATALOG`/`IMAGE_REGISTRY` remain as read-only views of the built-in specs.
+

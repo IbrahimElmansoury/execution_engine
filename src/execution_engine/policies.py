@@ -57,6 +57,11 @@ class SessionPolicy:
     tmpfs_size_bytes: int = 536_870_912
     idle_timeout_seconds: float = 1_800
     max_lifetime_seconds: float = 21_600
+    # Start the session in a *setup* phase with outbound network access, then
+    # switch it off in place with ``ExecutionEngine.lock_network``. Only a
+    # trusted orchestrator should enable this. It requires ``network_disabled``
+    # because the end state of the session is "no external network".
+    setup_network_enabled: bool = False
 
     def __post_init__(self) -> None:
         _validate_memory_limit(self.memory_limit)
@@ -76,6 +81,13 @@ class SessionPolicy:
             raise ValueError("network_disabled must be a boolean.")
         if not isinstance(self.read_only_rootfs, bool):
             raise ValueError("read_only_rootfs must be a boolean.")
+        if not isinstance(self.setup_network_enabled, bool):
+            raise ValueError("setup_network_enabled must be a boolean.")
+        if self.setup_network_enabled and not self.network_disabled:
+            raise ValueError(
+                "setup_network_enabled requires network_disabled=True: the session "
+                "ends its setup phase with no external network."
+            )
         if (
             isinstance(self.tmpfs_size_bytes, bool)
             or not isinstance(self.tmpfs_size_bytes, int)

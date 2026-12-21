@@ -7,13 +7,20 @@ import logging
 import os
 import re
 import threading
-from dataclasses import asdict, dataclass, replace
+import time
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 from uuid import uuid4
 
 from execution_engine.docker_runtime import ContainerResult, DockerRuntime, DockerRuntimeError
+from execution_engine.environments import (
+    CacheScope,
+    EnvironmentRegistry,
+    EnvironmentSpec,
+    ReadyCheck,
+)
 from execution_engine.policies import (
     CommandPolicy,
     ExecutionProfile,
@@ -45,6 +52,18 @@ class SessionStatus(StrEnum):
     FAILED = "failed"
 
 
+class SessionPhase(StrEnum):
+    """Network phase of a session.
+
+    ``SETUP`` sessions have outbound network access (dependency installation).
+    ``lock_network`` moves them to ``RUN``, where only the private session
+    network (sidecar services) is reachable.
+    """
+
+    SETUP = "setup"
+    RUN = "run"
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionSessionInfo:
     session_id: str
@@ -57,6 +76,10 @@ class ExecutionSessionInfo:
     last_activity_at: str
     status: SessionStatus = SessionStatus.RUNNING
     failure_reason: str | None = None
+    phase: SessionPhase = SessionPhase.RUN
+    # Hostname other containers on the session network use to reach this one.
+    network_host: str | None = None
+    services: tuple[str, ...] = ()
 
     def to_public_dict(self) -> dict:
         """Return safe session metadata without Docker container internals."""
@@ -70,7 +93,21 @@ class ExecutionSessionInfo:
             "last_activity_at": self.last_activity_at,
             "status": self.status.value,
             "failure_reason": self.failure_reason,
+            "phase": self.phase.value,
+            "network_host": self.network_host,
+            "services": list(self.services),
         }
+
+
+@dataclass(slots=True)
+class _SessionResources:
+    """Docker objects owned by a session besides its main container."""
+
+    networks: dict[str, str] = field(default_factory=dict)  # kind -> network name
+    services: dict[str, str] = field(default_factory=dict)  # service name -> container id
+
+    def __bool__(self) -> bool:
+        return bool(self.networks or self.services)
 
 
 @dataclass(slots=True)
@@ -79,6 +116,7 @@ class _SessionRecord:
     policy: SessionPolicy
     lock: threading.RLock
     command_in_progress: bool = False
+    resources: _SessionResources = field(default_factory=_SessionResources)
 
 
 def _utc_now() -> datetime:
@@ -126,15 +164,22 @@ class RuntimeSessionManager:
         *,
         runtime: DockerRuntime,
         workspace_manager: WorkspaceManager,
-        image_registry: dict,
+        image_registry: dict | None = None,
         default_session_policies: dict[ExecutionProfile, SessionPolicy],
         max_active_sessions: int = 8,
+        environments: EnvironmentRegistry | None = None,
     ):
+        if environments is None and image_registry is None:
+            raise ValueError("Provide environments or a legacy image_registry.")
         self._runtime = runtime
         self._workspace_manager = workspace_manager
         self._owner_id = workspace_manager.owner_id
-        self._image_registry = image_registry
+        self._environments = environments or EnvironmentRegistry.from_image_registry(
+            image_registry
+        )
         self._default_session_policies = default_session_policies
+        self._provisioning = 0
+        self._provisioning_workspaces: set[str] = set()
         if (
             isinstance(max_active_sessions, bool)
             or not isinstance(max_active_sessions, int)
@@ -168,9 +213,14 @@ class RuntimeSessionManager:
                 "last_activity_at": info.last_activity_at,
                 "status": info.status.value,
                 "failure_reason": info.failure_reason,
+                "phase": info.phase.value,
             },
             "policy": asdict(record.policy),
             "command_in_progress": record.command_in_progress,
+            "resources": {
+                "networks": dict(record.resources.networks),
+                "services": dict(record.resources.services),
+            },
         }
 
     def _persist(self, record: _SessionRecord) -> None:
@@ -199,9 +249,9 @@ class RuntimeSessionManager:
                     workspace_id = str(data["workspace_id"])
                     if not re.fullmatch(r"[0-9a-f]{32}", workspace_id):
                         raise ValueError("Invalid workspace ID in session metadata.")
-                    if environment not in self._image_registry:
+                    if environment not in self._environments:
                         raise ValueError("Unknown environment in session metadata.")
-                    if image_ref != self._image_registry[environment]:
+                    if image_ref != self._environments.get(environment).image_ref:
                         raise ValueError("Session image does not match the environment registry.")
                     _parse_timestamp(str(data["created_at"]))
                     _parse_timestamp(str(data["last_activity_at"]))
@@ -210,6 +260,8 @@ class RuntimeSessionManager:
                     if payload.get("schema_version") != 1:
                         raise ValueError("Unsupported session metadata schema version.")
                     policy = SessionPolicy(**payload["policy"])
+                    phase = SessionPhase(data.get("phase", SessionPhase.RUN.value))
+                    resources = self._load_resources(payload.get("resources"))
                     info = ExecutionSessionInfo(
                         session_id=session_id,
                         workspace_id=workspace_id,
@@ -221,6 +273,13 @@ class RuntimeSessionManager:
                         last_activity_at=str(data["last_activity_at"]),
                         status=status,
                         failure_reason=data.get("failure_reason"),
+                        phase=phase,
+                        network_host=(
+                            DockerRuntime.session_container_name(session_id)
+                            if resources.networks
+                            else None
+                        ),
+                        services=tuple(resources.services),
                     )
                     command_in_progress = payload.get("command_in_progress", False)
                     if not isinstance(command_in_progress, bool):
@@ -230,15 +289,68 @@ class RuntimeSessionManager:
                         policy=policy,
                         lock=threading.RLock(),
                         command_in_progress=command_in_progress,
+                        resources=resources,
                     )
                 except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
                     logger.warning("Ignoring invalid session metadata: %s", path)
+
+    @staticmethod
+    def _load_resources(payload: object) -> _SessionResources:
+        resources = _SessionResources()
+        if payload is None:
+            return resources
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid resources metadata.")
+        for kind, name in dict(payload.get("networks") or {}).items():
+            if kind not in {"internal", "egress"} or not re.fullmatch(
+                r"nextcommit-net-[0-9a-f]{12}-[a-z]+", str(name)
+            ):
+                raise ValueError("Invalid network metadata.")
+            resources.networks[str(kind)] = str(name)
+        for service, container_id in dict(payload.get("services") or {}).items():
+            if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", str(service)) or not str(container_id):
+                raise ValueError("Invalid service metadata.")
+            resources.services[str(service)] = str(container_id)
+        return resources
+
+    def _teardown_resources(self, record: _SessionRecord) -> bool:
+        """Remove sidecar containers and networks; returns True when nothing is left."""
+        resources = record.resources
+        if not resources:
+            return True
+        clean = True
+        for service, container_id in list(resources.services.items()):
+            try:
+                self._runtime.remove_container(container_id, expected_owner_id=self._owner_id)
+                del resources.services[service]
+            except DockerRuntimeError:
+                clean = False
+                logger.exception(
+                    "Could not remove service %s of session %s", service, record.info.session_id
+                )
+        if resources.services:
+            return False  # networks cannot be removed while endpoints remain
+        for kind in ("egress", "internal"):
+            name = resources.networks.get(kind)
+            if name is None:
+                continue
+            try:
+                self._runtime.remove_network(name, expected_owner_id=self._owner_id)
+                del resources.networks[kind]
+            except DockerRuntimeError:
+                clean = False
+                logger.exception(
+                    "Could not remove network %s of session %s", name, record.info.session_id
+                )
+        return clean
 
     def recover_sessions(self) -> list[ExecutionSessionInfo]:
         """Reattach running sessions and remove orphaned managed containers."""
         recovered: list[ExecutionSessionInfo] = []
         known_container_ids: set[str] = set()
         pending_container_ids: set[str] = set()
+        pending_session_ids: set[str] = set()
+        known_session_ids: set[str] = set()
 
         with self._lock:
             records = list(self._sessions.values())
@@ -256,6 +368,7 @@ class RuntimeSessionManager:
                         self._runtime.remove_container(info.container_id, expected_owner_id=self._owner_id)
                     except DockerRuntimeError:
                         logger.exception("Could not remove session with missing workspace %s", info.session_id)
+                    self._teardown_resources(record)
                     record.info = replace(
                         info,
                         status=SessionStatus.FAILED,
@@ -275,6 +388,8 @@ class RuntimeSessionManager:
                         exc_info=True,
                     )
                     pending_container_ids.add(info.container_id)
+                    pending_container_ids.update(record.resources.services.values())
+                    pending_session_ids.add(info.session_id)
                     continue
 
                 labels = container_details.get("labels", {})
@@ -289,6 +404,7 @@ class RuntimeSessionManager:
                             "Could not terminate session with an in-flight command: %s",
                             info.session_id,
                         )
+                    self._teardown_resources(record)
                     record.command_in_progress = False
                     record.info = replace(
                         info,
@@ -300,8 +416,24 @@ class RuntimeSessionManager:
                     )
                     self._persist(record)
                     continue
+                try:
+                    services_running = all(
+                        self._runtime.container_is_running(container_id)
+                        for container_id in record.resources.services.values()
+                    )
+                except DockerRuntimeError:
+                    logger.warning(
+                        "Could not inspect services of session %s; recovery remains pending",
+                        info.session_id,
+                        exc_info=True,
+                    )
+                    pending_container_ids.add(info.container_id)
+                    pending_container_ids.update(record.resources.services.values())
+                    pending_session_ids.add(info.session_id)
+                    continue
                 is_valid_session_container = (
-                    container_details.get("status") == "running"
+                    services_running
+                    and container_details.get("status") == "running"
                     and labels.get(DockerRuntime.SESSION_LABEL) == info.session_id
                     and labels.get(DockerRuntime.WORKSPACE_LABEL) == info.workspace_id
                     and labels.get(DockerRuntime.ENVIRONMENT_LABEL) == info.environment
@@ -312,6 +444,8 @@ class RuntimeSessionManager:
                 )
                 if is_valid_session_container:
                     known_container_ids.add(info.container_id)
+                    known_container_ids.update(record.resources.services.values())
+                    known_session_ids.add(info.session_id)
                     recovered.append(info)
                 else:
                     # Remove only containers explicitly labeled as this session.
@@ -323,6 +457,7 @@ class RuntimeSessionManager:
                             self._runtime.remove_container(info.container_id, expected_owner_id=self._owner_id)
                         except DockerRuntimeError:
                             logger.exception("Could not remove invalid session container %s", info.session_id)
+                    self._teardown_resources(record)
                     record.info = replace(
                         info,
                         status=SessionStatus.FAILED,
@@ -352,6 +487,22 @@ class RuntimeSessionManager:
             # later explicit recover_sessions() call can retry recovery.
             logger.warning("Could not scan Docker for orphaned sessions during startup", exc_info=True)
 
+        # Networks of sessions that are neither live nor pending are orphans.
+        try:
+            for network in self._runtime.list_managed_networks(owner_id=self._owner_id):
+                labels = (getattr(network, "attrs", None) or {}).get("Labels") or {}
+                session_label = labels.get(DockerRuntime.SESSION_LABEL)
+                if session_label in known_session_ids or session_label in pending_session_ids:
+                    continue
+                try:
+                    self._runtime.remove_network(
+                        network.name, expected_owner_id=self._owner_id
+                    )
+                except DockerRuntimeError:
+                    logger.exception("Could not clean orphaned execution network %s", network.name)
+        except DockerRuntimeError:
+            logger.warning("Could not scan Docker for orphaned networks during startup", exc_info=True)
+
         return recovered
 
     def create_session(
@@ -373,8 +524,7 @@ class RuntimeSessionManager:
         except (ValueError, TypeError) as exc:
             raise ValueError(f"Unsupported execution profile: {profile}") from exc
 
-        if environment not in self._image_registry:
-            raise ValueError(f"Unsupported execution environment: {environment}")
+        spec = self._environments.get(environment)
         policy = session_policy or self._default_session_policies[profile]
         if not isinstance(policy, SessionPolicy):
             raise ValueError("session_policy must be a SessionPolicy.")
@@ -414,6 +564,10 @@ class RuntimeSessionManager:
                         raise SessionError(
                             "A previous session for this workspace could not be cleaned up."
                         ) from exc
+                    if not self._teardown_resources(previous):
+                        raise SessionError(
+                            "A previous session for this workspace could not be cleaned up."
+                        )
                     previous.info = replace(
                         previous.info,
                         status=SessionStatus.CLOSED,
@@ -421,40 +575,51 @@ class RuntimeSessionManager:
                     )
                     self._persist(previous)
 
+            if workspace_id in self._provisioning_workspaces:
+                raise SessionError("A session for this workspace is already being created.")
             active_sessions = [
                 item
                 for item in self._sessions.values()
                 if item.info.status == SessionStatus.RUNNING
             ]
-            if len(active_sessions) >= self._max_active_sessions:
+            if len(active_sessions) + self._provisioning >= self._max_active_sessions:
                 raise SessionError(
                     f"Active execution session limit reached ({self._max_active_sessions})."
                 )
+            # Reserve the slot, then provision outside the manager-wide lock so
+            # waiting for a database sidecar never blocks other sessions.
+            self._provisioning += 1
+            self._provisioning_workspaces.add(workspace_id)
 
+        try:
             session_id = uuid4().hex
-            image_ref = self._image_registry[environment]
             now = _utc_now().isoformat()
-            container_id = self._runtime.create_session_container(
-                image_ref=image_ref,
-                workspace_path=workspace_path,
+            container_id, resources, phase = self._provision(
+                spec=spec,
+                policy=policy,
+                profile=profile,
                 session_id=session_id,
                 workspace_id=workspace_id,
-                environment=environment,
-                policy=policy,
-                profile=profile.value,
-                owner_id=self._owner_id,
+                workspace_path=workspace_path,
             )
             info = ExecutionSessionInfo(
                 session_id=session_id,
                 workspace_id=workspace_id,
-                environment=environment,
-                image_ref=image_ref,
+                environment=spec.key,
+                image_ref=spec.image_ref,
                 profile=profile,
                 container_id=container_id,
                 created_at=now,
                 last_activity_at=now,
+                phase=phase,
+                network_host=(
+                    DockerRuntime.session_container_name(session_id) if resources.networks else None
+                ),
+                services=tuple(resources.services),
             )
-            record = _SessionRecord(info=info, policy=policy, lock=threading.RLock())
+            record = _SessionRecord(
+                info=info, policy=policy, lock=threading.RLock(), resources=resources
+            )
             try:
                 self._persist(record)
             except OSError as exc:
@@ -462,9 +627,139 @@ class RuntimeSessionManager:
                     self._runtime.remove_container(container_id, expected_owner_id=self._owner_id)
                 except DockerRuntimeError:
                     logger.exception("Could not remove container after session metadata failure")
+                self._teardown_resources(record)
                 raise SessionError("Could not persist execution session metadata.") from exc
-            self._sessions[session_id] = record
+            with self._lock:
+                self._sessions[session_id] = record
             return info
+        finally:
+            with self._lock:
+                self._provisioning -= 1
+                self._provisioning_workspaces.discard(workspace_id)
+
+    def _provision(
+        self,
+        *,
+        spec: EnvironmentSpec,
+        policy: SessionPolicy,
+        profile: ExecutionProfile,
+        session_id: str,
+        workspace_id: str,
+        workspace_path: Path,
+    ) -> tuple[str, _SessionResources, SessionPhase]:
+        """Create caches, networks, sidecars and the session container.
+
+        Any failure removes everything created so far.
+        """
+        resources = _SessionResources()
+        container_id: str | None = None
+        try:
+            extra_volumes: dict[str, dict[str, str]] = {}
+            for cache in spec.caches:
+                if cache.scope == CacheScope.WORKSPACE:
+                    host = self._workspace_manager.workspace_cache_path(workspace_id, cache.name)
+                    mode = "rw"
+                else:
+                    host = self._workspace_manager.shared_cache_path(spec.key, cache.name)
+                    mode = "ro"
+                extra_volumes[str(host)] = {"bind": cache.mount_path, "mode": mode}
+
+            use_networks = bool(spec.services) or policy.setup_network_enabled
+            internal = None
+            if use_networks:
+                internal = DockerRuntime.network_name(session_id, "internal")
+                self._runtime.create_network(
+                    name=internal, internal=True, session_id=session_id, owner_id=self._owner_id
+                )
+                resources.networks["internal"] = internal
+                if policy.setup_network_enabled or not policy.network_disabled:
+                    egress = DockerRuntime.network_name(session_id, "egress")
+                    self._runtime.create_network(
+                        name=egress, internal=False, session_id=session_id, owner_id=self._owner_id
+                    )
+                    resources.networks["egress"] = egress
+
+            hosts: dict[str, str] = {}
+            for service in spec.services:
+                resources.services[service.name] = self._runtime.create_service_container(
+                    spec=service,
+                    session_id=session_id,
+                    owner_id=self._owner_id,
+                    network=internal,
+                )
+                hosts[service.name] = DockerRuntime.service_container_name(session_id, service.name)
+            for service in spec.services:
+                if service.ready is not None:
+                    self._wait_ready(resources.services[service.name], service.ready, service.name)
+
+            extra_environment = spec.resolve_env(hosts)
+            if use_networks:
+                extra_environment["NEXTCOMMIT_SESSION_HOST"] = DockerRuntime.session_container_name(
+                    session_id
+                )
+            container_id = self._runtime.create_session_container(
+                image_ref=spec.image_ref,
+                workspace_path=workspace_path,
+                session_id=session_id,
+                workspace_id=workspace_id,
+                environment=spec.key,
+                policy=policy,
+                profile=profile.value,
+                owner_id=self._owner_id,
+                network=internal,
+                extra_volumes=extra_volumes or None,
+                extra_environment=extra_environment or None,
+            )
+            phase = SessionPhase.RUN
+            egress_name = resources.networks.get("egress")
+            if egress_name is not None:
+                self._runtime.connect_network(container_id, egress_name)
+                if policy.setup_network_enabled:
+                    phase = SessionPhase.SETUP
+            return container_id, resources, phase
+        except BaseException:
+            if container_id is not None:
+                try:
+                    self._runtime.remove_container(container_id, expected_owner_id=self._owner_id)
+                except DockerRuntimeError:
+                    logger.exception("Could not remove container after provisioning failure")
+            cleanup = _SessionRecord(
+                info=ExecutionSessionInfo(
+                    session_id=session_id,
+                    workspace_id=workspace_id,
+                    environment=spec.key,
+                    image_ref=spec.image_ref,
+                    profile=profile,
+                    container_id=container_id or "",
+                    created_at="",
+                    last_activity_at="",
+                ),
+                policy=policy,
+                lock=threading.RLock(),
+                resources=resources,
+            )
+            self._teardown_resources(cleanup)
+            raise
+
+    def _wait_ready(self, container_id: str, check: ReadyCheck, label: str) -> None:
+        deadline = time.monotonic() + check.timeout_seconds
+        while True:
+            try:
+                code = self._runtime.run_check(
+                    container_id,
+                    list(check.command),
+                    timeout_seconds=min(10.0, max(0.1, deadline - time.monotonic())),
+                    workdir=None,
+                )
+            except DockerRuntimeError as exc:
+                raise SessionError(f"Service {label} stopped before it became ready.") from exc
+            if code == 0:
+                return
+            if time.monotonic() + check.interval_seconds >= deadline:
+                raise SessionError(
+                    f"Service {label} was not ready after {check.timeout_seconds:g} seconds."
+                )
+            time.sleep(check.interval_seconds)
 
     def get_session(self, session_id: str) -> ExecutionSessionInfo:
         with self._lock:
@@ -498,6 +793,7 @@ class RuntimeSessionManager:
             )
             self._persist(record)
             raise SessionError(str(exc)) from exc
+        self._teardown_resources(record)
         record.command_in_progress = False
         record.info = replace(
             info,
@@ -576,6 +872,14 @@ class RuntimeSessionManager:
                 raise SessionUnavailableError("Associated workspace is unavailable.") from exc
 
             working_directory = self._resolve_cwd(workspace_path, cwd)
+            spec = self._environments.get(info.environment)
+            exec_environment = environment
+            if info.phase == SessionPhase.SETUP and spec.setup_env:
+                hosts = {
+                    name: DockerRuntime.service_container_name(info.session_id, name)
+                    for name in record.resources.services
+                }
+                exec_environment = {**spec.resolve_setup_env(hosts), **(environment or {})}
             record.info = replace(info, last_activity_at=now.isoformat())
             record.command_in_progress = True
             try:
@@ -592,7 +896,7 @@ class RuntimeSessionManager:
                     command=command,
                     policy=effective_command_policy,
                     workdir=working_directory,
-                    environment=environment,
+                    environment=exec_environment,
                 )
             except Exception as exc:
                 # A runtime failure leaves process state uncertain. Fail closed
@@ -633,6 +937,15 @@ class RuntimeSessionManager:
                 limit_violations.append("workspace directory count")
             if workspace_usage.largest_file_bytes > self._workspace_manager.max_file_bytes:
                 limit_violations.append("per-file size")
+            if any(cache.scope == CacheScope.WORKSPACE for cache in spec.caches):
+                try:
+                    cache_bytes = self._workspace_manager.measure_workspace_cache_bytes(
+                        info.workspace_id
+                    )
+                except OSError:
+                    cache_bytes = 0
+                if cache_bytes > self._workspace_manager.max_cache_bytes:
+                    limit_violations.append("cache size")
             if limit_violations:
                 reason = (
                     "Workspace exceeded configured limits after command execution: "
@@ -695,6 +1008,60 @@ class RuntimeSessionManager:
                     ) from exc
             return result
 
+    def lock_network(self, session_id: str) -> ExecutionSessionInfo:
+        """End the setup phase: detach the session from outbound networking.
+
+        The container keeps running and keeps its private network (sidecar
+        services). If the detachment cannot be confirmed the session is
+        terminated rather than left with unexpected network access.
+        """
+        with self._lock:
+            record = self._sessions.get(session_id)
+        if record is None:
+            raise SessionNotFoundError(f"Execution session not found: {session_id}")
+        with record.lock:
+            info = record.info
+            if info.status != SessionStatus.RUNNING:
+                raise SessionUnavailableError(
+                    f"Execution session is not running (status={info.status.value})."
+                )
+            egress = record.resources.networks.get("egress")
+            if info.phase != SessionPhase.SETUP or egress is None:
+                raise SessionError("Session is not in its network setup phase.")
+
+            failure: str | None = None
+            try:
+                self._runtime.disconnect_network(info.container_id, egress)
+                if egress in self._runtime.container_networks(info.container_id):
+                    failure = "The session was still attached to the outbound network."
+            except DockerRuntimeError as exc:
+                failure = f"Could not detach the outbound network: {exc}"
+            if failure is not None:
+                try:
+                    self._expire_record(
+                        record,
+                        SessionStatus.FAILED,
+                        f"Network lock failed; session terminated. {failure}",
+                    )
+                except SessionError:
+                    logger.exception("Could not clean session after network lock failure")
+                raise SessionError(failure)
+
+            try:
+                self._runtime.remove_network(egress, expected_owner_id=self._owner_id)
+                del record.resources.networks["egress"]
+            except DockerRuntimeError:
+                # The session is already isolated; the janitor retries removal.
+                logger.exception("Could not remove outbound network %s", egress)
+            record.info = replace(
+                info, phase=SessionPhase.RUN, last_activity_at=_utc_now().isoformat()
+            )
+            try:
+                self._persist(record)
+            except OSError as exc:
+                raise SessionError("Network was locked but session state could not be saved.") from exc
+            return record.info
+
     @staticmethod
     def _resolve_cwd(workspace_path: Path, cwd: str) -> str:
         if not isinstance(cwd, str) or not cwd or "\x00" in cwd:
@@ -722,6 +1089,9 @@ class RuntimeSessionManager:
                     self._runtime.remove_container(record.info.container_id, expected_owner_id=self._owner_id)
                 except DockerRuntimeError as exc:
                     raise SessionError(str(exc)) from exc
+            if not self._teardown_resources(record):
+                self._persist(record)
+                raise SessionError("Session services or networks could not be removed.")
             record.info = replace(
                 record.info,
                 status=SessionStatus.CLOSED,
@@ -774,6 +1144,9 @@ class RuntimeSessionManager:
                             "Could not retry cleanup for terminal session %s",
                             record.info.session_id,
                         )
+                    else:
+                        if record.resources and self._teardown_resources(record):
+                            self._persist(record)
                     continue
 
                 try:
@@ -798,6 +1171,7 @@ class RuntimeSessionManager:
                             "Could not remove unexpectedly stopped session %s",
                             record.info.session_id,
                         )
+                    self._teardown_resources(record)
                     record.info = replace(
                         record.info,
                         status=SessionStatus.FAILED,
@@ -874,6 +1248,9 @@ class RuntimeSessionManager:
                         "Could not remove container while pruning session %s",
                         info.session_id,
                     )
+                    continue
+
+                if not self._teardown_resources(record):
                     continue
 
                 try:

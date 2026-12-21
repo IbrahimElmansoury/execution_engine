@@ -10,9 +10,20 @@ from execution_engine.engine import (
     ExecutionEngine,
     ExecutionEnvironment,
     ExecutionReport,
+    ProcessError,
+    ProcessStatus,
     SessionInspection,
     ToolAvailability,
+)
+from execution_engine.environments import (
+    CacheScope,
+    CacheSpec,
+    EnvironmentRegistry,
+    EnvironmentSpec,
+    ReadyCheck,
+    ServiceSpec,
     ToolCategory,
+    builtin_environments,
 )
 from execution_engine.policies import (
     CommandPolicy,
@@ -27,6 +38,7 @@ from execution_engine.sessions import (
     ExecutionSessionInfo,
     SessionError,
     SessionNotFoundError,
+    SessionPhase,
     SessionStatus,
     SessionUnavailableError,
 )
@@ -38,6 +50,8 @@ from execution_engine.workspace import (
 )
 
 __all__ = [
+    "CacheScope",
+    "CacheSpec",
     "CommandPolicy",
     "ContainerResult",
     "DEFAULT_COMMAND_POLICIES",
@@ -46,15 +60,22 @@ __all__ = [
     "DockerRuntime",
     "DockerRuntimeError",
     "EnvironmentInspection",
+    "EnvironmentRegistry",
+    "EnvironmentSpec",
     "ExecutionEngine",
     "ExecutionEnvironment",
     "ExecutionPolicy",
     "ExecutionProfile",
     "ExecutionReport",
     "ExecutionSessionInfo",
+    "ProcessError",
+    "ProcessStatus",
+    "ReadyCheck",
+    "ServiceSpec",
     "SessionError",
     "SessionInspection",
     "SessionNotFoundError",
+    "SessionPhase",
     "SessionPolicy",
     "SessionStatus",
     "SessionUnavailableError",
@@ -64,4 +85,5 @@ __all__ = [
     "WorkspaceInfo",
     "WorkspaceManager",
     "WorkspaceUsage",
+    "builtin_environments",
 ]

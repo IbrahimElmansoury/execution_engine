@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from docker.client import DockerClient
 from docker.errors import DockerException, ImageNotFound, NotFound
 from requests.exceptions import RequestException
 
+from execution_engine.environments import ServiceSpec
 from execution_engine.policies import CommandPolicy, ExecutionPolicy, SessionPolicy
 
 
@@ -82,6 +84,8 @@ class DockerRuntime:
     WORKSPACE_LABEL = "nextcommit.execution_engine.workspace_id"
     ENVIRONMENT_LABEL = "nextcommit.execution_engine.environment"
     OWNER_LABEL = "nextcommit.execution_engine.owner_id"
+    KIND_LABEL = "nextcommit.execution_engine.kind"
+    SERVICE_LABEL = "nextcommit.execution_engine.service"
 
     KEEPALIVE_COMMAND = ["sh", "-c", "while :; do sleep 3600; done"]
     CONTAINER_LOG_CONFIG = {
@@ -225,10 +229,16 @@ class DockerRuntime:
         workspace_path: str | Path,
         labels: dict[str, str],
         name: str,
+        network: str | None = None,
+        extra_volumes: Mapping[str, Mapping[str, str]] | None = None,
+        extra_environment: Mapping[str, str] | None = None,
     ) -> dict:
         volumes, user = self._workspace_mount(workspace_path)
+        if extra_volumes:
+            volumes = {**volumes, **{k: dict(v) for k, v in extra_volumes.items()}}
+        environment = {**DockerRuntime.BASE_ENVIRONMENT, **(extra_environment or {})}
         tmpfs_options = f"rw,nosuid,nodev,size={policy.tmpfs_size_bytes}"
-        return {
+        options = {
             "image": image_ref,
             "command": command,
             "working_dir": "/workspace",
@@ -236,14 +246,13 @@ class DockerRuntime:
             "name": name,
             "volumes": volumes,
             "user": user,
-            "environment": dict(DockerRuntime.BASE_ENVIRONMENT),
+            "environment": environment,
             "mem_limit": policy.memory_limit,
             # Setting swap equal to the memory cap prevents Docker's default
             # memory+swap allowance from silently doubling the effective cap.
             "memswap_limit": policy.memory_limit,
             "nano_cpus": policy.nano_cpus,
             "pids_limit": policy.pids_limit,
-            "network_disabled": policy.network_disabled,
             "cap_drop": ["ALL"],
             "security_opt": ["no-new-privileges:true"],
             "read_only": policy.read_only_rootfs,
@@ -259,6 +268,12 @@ class DockerRuntime:
                 "config": dict(DockerRuntime.CONTAINER_LOG_CONFIG["config"]),
             },
         }
+        if network is None:
+            options["network_disabled"] = policy.network_disabled
+        else:
+            # Docker rejects network_disabled together with a named network.
+            options["network"] = network
+        return options
 
     def create_session_container(
         self,
@@ -271,8 +286,17 @@ class DockerRuntime:
         policy: SessionPolicy,
         profile: str,
         owner_id: str,
+        network: str | None = None,
+        extra_volumes: Mapping[str, Mapping[str, str]] | None = None,
+        extra_environment: Mapping[str, str] | None = None,
     ) -> str:
-        """Create a long-lived, isolated container for a workspace session."""
+        """Create a long-lived, isolated container for a workspace session.
+
+        ``network`` attaches the container to an existing user-defined network
+        (created with :meth:`create_network`) instead of disabling networking.
+        ``extra_volumes`` are additional bind mounts (for caches) and
+        ``extra_environment`` is merged over the base container environment.
+        """
         if not self.image_exists(image_ref):
             raise DockerRuntimeError(f"Docker image not found: {image_ref}")
         if not re.fullmatch(r"[0-9a-f]{32}", session_id):
@@ -297,7 +321,10 @@ class DockerRuntime:
             policy=policy,
             workspace_path=workspace_path,
             labels=labels,
-            name=f"nextcommit-exec-{session_id[:12]}",
+            name=self.session_container_name(session_id),
+            network=network,
+            extra_volumes=extra_volumes,
+            extra_environment=extra_environment,
         )
 
         container = None
@@ -326,6 +353,232 @@ class DockerRuntime:
                 except (DockerException, RequestException):
                     logger.exception("Failed to remove partially-created session container")
             raise
+
+    # ------------------------------------------------------------------
+    # Names, networks and sidecar services
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def session_container_name(session_id: str) -> str:
+        """DNS name other containers on the session network use to reach it."""
+        return f"nextcommit-exec-{session_id[:12]}"
+
+    @staticmethod
+    def service_container_name(session_id: str, service: str) -> str:
+        return f"nextcommit-exec-{session_id[:12]}-{service}"
+
+    @staticmethod
+    def network_name(session_id: str, kind: str) -> str:
+        return f"nextcommit-net-{session_id[:12]}-{kind}"
+
+    def _network_labels(self, session_id: str, owner_id: str) -> dict[str, str]:
+        return {
+            self.MANAGED_LABEL: "true",
+            self.OWNER_LABEL: owner_id,
+            self.SESSION_LABEL: session_id,
+        }
+
+    def create_network(
+        self,
+        *,
+        name: str,
+        internal: bool,
+        session_id: str,
+        owner_id: str,
+    ) -> str:
+        """Create a labeled bridge network. ``internal`` networks have no egress."""
+        if not re.fullmatch(r"[0-9a-f]{32}", session_id):
+            raise ValueError("Invalid session ID.")
+        if not re.fullmatch(r"[0-9a-f]{32}", owner_id):
+            raise ValueError("Invalid Engine owner ID.")
+        if not re.fullmatch(r"nextcommit-net-[0-9a-f]{12}-[a-z]+", name):
+            raise ValueError("Invalid network name.")
+        try:
+            self._client.networks.create(
+                name,
+                driver="bridge",
+                internal=bool(internal),
+                labels=self._network_labels(session_id, owner_id),
+                check_duplicate=True,
+            )
+        except (DockerException, RequestException) as exc:
+            raise DockerRuntimeError(f"Could not create Docker network: {name}") from exc
+        return name
+
+    def connect_network(self, container_id: str, network: str) -> None:
+        try:
+            self._client.networks.get(network).connect(container_id)
+        except (DockerException, RequestException) as exc:
+            raise DockerRuntimeError(f"Could not connect container to network: {network}") from exc
+
+    def disconnect_network(self, container_id: str, network: str) -> None:
+        try:
+            self._client.networks.get(network).disconnect(container_id, force=True)
+        except NotFound:
+            return
+        except (DockerException, RequestException) as exc:
+            raise DockerRuntimeError(
+                f"Could not disconnect container from network: {network}"
+            ) from exc
+
+    def container_networks(self, container_id: str) -> tuple[str, ...]:
+        """Names of the networks a container is currently attached to."""
+        try:
+            container = self._client.containers.get(container_id)
+            container.reload()
+            networks = container.attrs.get("NetworkSettings", {}).get("Networks") or {}
+            return tuple(sorted(networks))
+        except NotFound:
+            return ()
+        except (DockerException, RequestException) as exc:
+            raise DockerRuntimeError(f"Could not inspect container networks: {container_id}") from exc
+
+    def remove_network(self, network: str, *, expected_owner_id: str | None = None) -> None:
+        """Remove a managed network; a missing network is harmless."""
+        try:
+            handle = self._client.networks.get(network)
+        except NotFound:
+            return
+        except (DockerException, RequestException) as exc:
+            raise DockerRuntimeError(f"Could not retrieve network for removal: {network}") from exc
+        try:
+            handle.reload()
+            labels = dict((handle.attrs or {}).get("Labels") or {})
+            if labels.get(self.MANAGED_LABEL) != "true":
+                raise DockerRuntimeError(
+                    "Refusing to remove a network not created by this Execution Engine."
+                )
+            if expected_owner_id is not None and labels.get(self.OWNER_LABEL) != expected_owner_id:
+                raise DockerRuntimeError(
+                    "Refusing to remove a network owned by another Engine state root."
+                )
+            handle.remove()
+        except NotFound:
+            return
+        except (DockerException, RequestException) as exc:
+            raise DockerRuntimeError(f"Could not remove network: {network}") from exc
+
+    def list_managed_networks(self, *, owner_id: str) -> list:
+        if not re.fullmatch(r"[0-9a-f]{32}", owner_id):
+            raise ValueError("Invalid Engine owner ID.")
+        try:
+            networks = self._client.networks.list(
+                filters={"label": f"{self.MANAGED_LABEL}=true"}
+            )
+        except (DockerException, RequestException) as exc:
+            raise DockerRuntimeError("Could not list managed execution networks.") from exc
+        return [
+            item
+            for item in networks
+            if ((getattr(item, "attrs", None) or {}).get("Labels") or {}).get(self.OWNER_LABEL)
+            == owner_id
+        ]
+
+    def create_service_container(
+        self,
+        *,
+        spec: ServiceSpec,
+        session_id: str,
+        owner_id: str,
+        network: str,
+        environment: Mapping[str, str] | None = None,
+    ) -> str:
+        """Start a hardened sidecar container on a session network."""
+        if not re.fullmatch(r"[0-9a-f]{32}", session_id):
+            raise ValueError("Invalid session ID.")
+        if not re.fullmatch(r"[0-9a-f]{32}", owner_id):
+            raise ValueError("Invalid Engine owner ID.")
+        if not self.image_exists(spec.image_ref):
+            raise DockerRuntimeError(f"Docker image not found: {spec.image_ref}")
+        tmpfs = {"/tmp": "rw,nosuid,nodev,size=268435456", **dict(spec.tmpfs)}
+        options = {
+            "image": spec.image_ref,
+            "command": list(spec.command) if spec.command else None,
+            "name": self.service_container_name(session_id, spec.name),
+            "detach": True,
+            "network": network,
+            "environment": {**spec.environment, **(environment or {})},
+            "mem_limit": spec.memory_limit,
+            "memswap_limit": spec.memory_limit,
+            "nano_cpus": spec.nano_cpus,
+            "pids_limit": spec.pids_limit,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "read_only": spec.read_only,
+            "tmpfs": tmpfs,
+            "init": True,
+            "restart_policy": {"Name": "no"},
+            "labels": {
+                self.MANAGED_LABEL: "true",
+                self.OWNER_LABEL: owner_id,
+                self.SESSION_LABEL: session_id,
+                self.KIND_LABEL: "service",
+                self.SERVICE_LABEL: spec.name,
+            },
+            "log_config": {
+                "type": self.CONTAINER_LOG_CONFIG["type"],
+                "config": dict(self.CONTAINER_LOG_CONFIG["config"]),
+            },
+        }
+        if spec.user is not None:
+            options["user"] = spec.user
+        if options["command"] is None:
+            del options["command"]
+        container = None
+        try:
+            container = self._client.containers.run(**options)
+            return str(container.id)
+        except (DockerException, RequestException) as exc:
+            if container is not None:
+                try:
+                    container.remove(force=True)
+                except (DockerException, RequestException):
+                    logger.exception("Failed to remove partially-created service container")
+            raise DockerRuntimeError(f"Could not start service container: {spec.name}") from exc
+
+    def run_check(
+        self,
+        container_id: str,
+        command: list[str],
+        *,
+        timeout_seconds: float,
+        workdir: str | None = None,
+    ) -> int | None:
+        """Run a short readiness probe in a container and return its exit code.
+
+        Returns ``None`` if the probe is still running after ``timeout_seconds``.
+        Probes must be short and self-terminating (for example ``curl --max-time``);
+        a stuck probe is abandoned, not killed, and disappears with the container.
+        """
+        self._validate_command(command)
+        container = self.get_container(container_id)
+        try:
+            container.reload()
+            if container.attrs.get("State", {}).get("Status") != "running":
+                raise DockerRuntimeError("Container is not running.")
+            created = self._client.api.exec_create(
+                container.id,
+                cmd=["sh", "-c", 'exec "$@"', "nextcommit-check", *command],
+                stdout=False,
+                stderr=False,
+                stdin=False,
+                tty=False,
+                workdir=workdir,
+            )
+            exec_id = created["Id"]
+            self._client.api.exec_start(exec_id, detach=True, tty=False)
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                state = self._client.api.exec_inspect(exec_id)
+                if not state.get("Running", False):
+                    exit_code = state.get("ExitCode")
+                    return None if exit_code is None else int(exit_code)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                time.sleep(min(self.POLL_INTERVAL, remaining))
+        except (DockerException, RequestException) as exc:
+            raise DockerRuntimeError("Could not run readiness probe.") from exc
 
     def get_container(self, container_id: str):
         try:
@@ -356,6 +609,9 @@ class DockerRuntime:
                 "labels": dict(getattr(container, "labels", {}) or {}),
                 "image_id": container.attrs.get("Image"),
                 "image_ref": container.attrs.get("Config", {}).get("Image"),
+                "networks": sorted(
+                    container.attrs.get("NetworkSettings", {}).get("Networks") or {}
+                ),
             }
         except NotFound:
             return {
@@ -364,6 +620,7 @@ class DockerRuntime:
                 "labels": {},
                 "image_id": None,
                 "image_ref": None,
+                "networks": [],
             }
         except (DockerException, RequestException) as exc:
             raise DockerRuntimeError(f"Could not inspect container: {container_id}") from exc

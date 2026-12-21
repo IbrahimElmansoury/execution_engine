@@ -30,6 +30,9 @@ class FakeRuntime:
         self.one_shot_calls.append(call)
         return ContainerResult(0, "legacy-ok", "")
 
+    def list_managed_networks(self, *, owner_id):
+        return []
+
     def list_managed_containers(self, *, owner_id=None):
         return [
             SimpleNamespace(id=container_id, labels=entry["labels"])

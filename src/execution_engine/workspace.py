@@ -187,8 +187,15 @@ class WorkspaceManager:
         max_files: int = 30_000,
         max_file_bytes: int = 134_217_728,
         max_directories: int = 10_000,
+        max_cache_bytes: int = 2_147_483_648,
     ):
-        limits = (max_workspace_bytes, max_files, max_file_bytes, max_directories)
+        limits = (
+            max_workspace_bytes,
+            max_files,
+            max_file_bytes,
+            max_directories,
+            max_cache_bytes,
+        )
         if any(
             isinstance(value, bool) or not isinstance(value, int) or value <= 0
             for value in limits
@@ -218,17 +225,25 @@ class WorkspaceManager:
         self._state_root = self._root / ".nextcommit-state"
         self._workspace_metadata_dir = self._state_root / "workspaces"
         self._session_metadata_dir = self._state_root / "sessions"
+        self._workspace_cache_dir = self._state_root / "caches" / "workspace"
+        self._shared_cache_dir = self._state_root / "caches" / "shared"
         self._workspace_metadata_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._session_metadata_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._workspace_cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._shared_cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._state_root.chmod(0o700)
         self._workspace_metadata_dir.chmod(0o700)
         self._session_metadata_dir.chmod(0o700)
+        self._state_root.joinpath("caches").chmod(0o700)
+        self._workspace_cache_dir.chmod(0o700)
+        self._shared_cache_dir.chmod(0o700)
         self._owner_id = self._load_or_create_owner_id()
 
         self._max_workspace_bytes = max_workspace_bytes
         self._max_files = max_files
         self._max_file_bytes = max_file_bytes
         self._max_directories = max_directories
+        self._max_cache_bytes = max_cache_bytes
         self._lock = threading.RLock()
         self._workspaces: dict[str, WorkspaceRecord] = {}
         self._recover_workspaces()
@@ -241,6 +256,61 @@ class WorkspaceManager:
     @property
     def session_metadata_dir(self) -> Path:
         return self._session_metadata_dir
+
+    @property
+    def max_cache_bytes(self) -> int:
+        return self._max_cache_bytes
+
+    # ------------------------------------------------------------------
+    # Caches (outside the workspace, so they never end up in a submission)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_cache_name(name: str) -> None:
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name):
+            raise ValueError("Invalid cache name.")
+
+    def workspace_cache_path(self, workspace_id: str, name: str) -> Path:
+        """Return (creating it) the private writable cache directory of a workspace."""
+        self._validate_id(workspace_id)
+        self._validate_cache_name(name)
+        path = self._workspace_cache_dir / workspace_id / name
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.parent.chmod(0o700)
+        path.chmod(0o700)
+        return path
+
+    def shared_cache_path(self, environment_key: str, name: str) -> Path:
+        """Return (creating it) a trusted-operator-populated, read-only-mounted cache."""
+        if not isinstance(environment_key, str) or not re.fullmatch(
+            r"[a-z0-9][a-z0-9._-]{0,63}", environment_key
+        ):
+            raise ValueError("Invalid environment key.")
+        self._validate_cache_name(name)
+        path = self._shared_cache_dir / environment_key / name
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.parent.chmod(0o700)
+        path.chmod(0o700)
+        return path
+
+    def measure_workspace_cache_bytes(self, workspace_id: str) -> int:
+        """Total size of a workspace's caches, stopping early above the limit."""
+        self._validate_id(workspace_id)
+        root = self._workspace_cache_dir / workspace_id
+        total = 0
+        if not root.is_dir():
+            return 0
+        for current_dir, _directories, files in os.walk(root, followlinks=False):
+            for filename in files:
+                try:
+                    entry = (Path(current_dir) / filename).stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(entry.st_mode):
+                    total += entry.st_size
+                if total > self._max_cache_bytes:
+                    return total
+        return total
 
     @property
     def owner_id(self) -> str:
@@ -367,6 +437,17 @@ class WorkspaceManager:
                 logger.warning("Removed orphan workspace directory %s", candidate.name)
             except OSError:
                 logger.exception("Could not remove orphan workspace directory %s", candidate)
+        # Caches of workspaces that no longer exist (crash between the two removals).
+        for cache_dir in self._workspace_cache_dir.iterdir():
+            if cache_dir.name in self._workspaces:
+                continue
+            try:
+                if cache_dir.is_dir() and not cache_dir.is_symlink():
+                    shutil.rmtree(cache_dir)
+                else:
+                    cache_dir.unlink()
+            except OSError:
+                logger.exception("Could not remove orphan workspace cache %s", cache_dir)
 
     def create_workspace(self, source_path: str | Path) -> WorkspaceInfo:
         """Create an isolated persistent copy of a submission snapshot."""
@@ -542,6 +623,7 @@ class WorkspaceManager:
 
             try:
                 shutil.rmtree(record.path)
+                shutil.rmtree(self._workspace_cache_dir / workspace_id, ignore_errors=True)
                 self._metadata_path(workspace_id).unlink(missing_ok=True)
             except OSError as exc:
                 raise WorkspaceError(f"Could not remove workspace: {exc}") from exc

@@ -65,10 +65,6 @@ RUN uv tool install --python /usr/local/bin/python \
 # Testing Tools
 # --------------------------------------------------
 
-# --------------------------------------------------
-# Testing Tools
-# --------------------------------------------------
-
 RUN uv tool install \
         --python /usr/local/bin/python \
         --with "pytest-cov==7.1.0" \

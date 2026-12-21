@@ -1,6 +1,6 @@
 # NextCommit Execution Engine
 
-`nextcommit-execution-engine` provides isolated workspaces and Docker-backed execution for engineering agents. Version `0.2.0` adds **persistent execution sessions** while keeping the original one-shot `execute()` API available for existing MCP operations.
+`nextcommit-execution-engine` provides isolated workspaces and Docker-backed execution for engineering agents. Version `0.2.0` added **persistent execution sessions** and `0.3.0` adds **environment specs, setup/run network phases, sidecar services, caches and background processes** while keeping the original one-shot `execute()` API available for existing MCP operations.
 
 ## What changed in 0.2.0
 
@@ -144,6 +144,56 @@ session = engine.create_session(
 ```
 
 Do not let an untrusted model choose this setting directly. The backend/orchestrator should decide whether network access is permitted for a submission and task. If policy requires tests/builds to run offline, install project-local dependencies in a short-lived network-enabled setup session, close it, then create a new network-disabled session. Project-local artifacts (for example, a Python `.venv` inside `/workspace`) survive because the workspace is persistent; container-local caches under `/tmp` do not. Consider a restricted egress proxy or package mirror in production.
+
+## Environment specs, phases, services and processes (0.3.0)
+
+An `EnvironmentSpec` plays the role a `devcontainer.json` plays in Codespaces, with one
+important difference: **it is trusted platform configuration.** Never build a spec from
+files inside a student's repository.
+
+```python
+from dataclasses import replace
+
+from execution_engine import (
+    DEFAULT_SESSION_POLICIES, CacheSpec, EnvironmentSpec, ExecutionEngine,
+    ExecutionProfile, ReadyCheck, ServiceSpec,
+)
+
+engine = ExecutionEngine()
+engine.environments.register(
+    EnvironmentSpec(
+        key="fastapi-pg",
+        image_ref="nextcommit/python-runner:3.14",
+        env={"DATABASE_URL": "postgresql://app:app@{service:db}:5432/app"},
+        setup_env={"PIP_INDEX_URL": "http://mirror.internal/simple"},  # setup phase only
+        caches=(CacheSpec("uv"),),
+        services=(
+            ServiceSpec(
+                name="db",
+                image_ref="postgres:16",
+                environment={"POSTGRES_USER": "app", "POSTGRES_PASSWORD": "app", "POSTGRES_DB": "app"},
+                ready=ReadyCheck(("pg_isready", "-U", "app")),
+            ),
+        ),
+    )
+)
+```
+
+Typical trusted-orchestrator flow:
+
+```python
+policy = replace(DEFAULT_SESSION_POLICIES[ExecutionProfile.BUILD], setup_network_enabled=True)
+session = engine.create_session(ws.workspace_id, "fastapi-pg", ExecutionProfile.BUILD, policy)
+engine.execute_in_session(session.session_id, ["uv", "sync"])      # outbound network on
+engine.lock_network(session.session_id)                             # outbound network off
+engine.start_process(session.session_id, "api", ["uv", "run", "uvicorn", "app:app", "--port", "8000"])
+engine.wait_until_ready(session.session_id, ReadyCheck.http(8000, "/health"), process="api")
+engine.execute_in_session(session.session_id, ["uv", "run", "pytest", "-q"])
+```
+
+Notes: the private network is `internal` (no egress) for the whole session; the egress network exists only
+until `lock_network`. Shared caches must be populated by an operator at `engine.shared_cache_path(env, name)`.
+Egress during setup is as open as the Docker host allows; restrict it with a proxy/mirror and firewall rules.
 
 ## Session lifecycle
 

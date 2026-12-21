@@ -37,8 +37,73 @@ class FakeRuntime:
         self.execute_started = Event()
         self.execute_release = Event()
         self.block_execution = False
+        self.networks = {}  # name -> {"internal": bool, "labels": dict}
+        self.container_networks_map = {}  # container id -> set of network names
+        self.created_kwargs = []
+        self.service_kwargs = []
+        self.ready_codes = []  # exit codes returned by successive run_check calls
+        self.fail_disconnect = False
+        self.leave_egress_attached = False
+
+    # --- networks / services -------------------------------------------------
+    def create_network(self, *, name, internal, session_id, owner_id):
+        self.networks[name] = {
+            "internal": internal,
+            "labels": {
+                "nextcommit.execution_engine.managed": "true",
+                "nextcommit.execution_engine.owner_id": owner_id,
+                "nextcommit.execution_engine.session_id": session_id,
+            },
+        }
+        return name
+
+    def list_managed_networks(self, *, owner_id):
+        return [
+            SimpleNamespace(name=name, attrs={"Labels": item["labels"]})
+            for name, item in self.networks.items()
+            if item["labels"]["nextcommit.execution_engine.owner_id"] == owner_id
+        ]
+
+    def remove_network(self, name, expected_owner_id=None):
+        self.networks.pop(name, None)
+
+    def connect_network(self, container_id, network):
+        self.container_networks_map.setdefault(container_id, set()).add(network)
+
+    def disconnect_network(self, container_id, network):
+        if self.fail_disconnect:
+            raise DockerRuntimeError("disconnect failed")
+        if self.leave_egress_attached:
+            return
+        self.container_networks_map.get(container_id, set()).discard(network)
+
+    def container_networks(self, container_id):
+        return tuple(sorted(self.container_networks_map.get(container_id, set())))
+
+    def create_service_container(self, *, spec, session_id, owner_id, network, environment=None):
+        self.service_kwargs.append({"spec": spec, "network": network})
+        container_id = f"service-{session_id}-{spec.name}"
+        self.containers[container_id] = {
+            "running": True,
+            "labels": {
+                "nextcommit.execution_engine.managed": "true",
+                "nextcommit.execution_engine.owner_id": owner_id,
+                "nextcommit.execution_engine.session_id": session_id,
+                "nextcommit.execution_engine.kind": "service",
+            },
+        }
+        self.container_networks_map[container_id] = {network}
+        return container_id
+
+    def run_check(self, container_id, command, *, timeout_seconds, workdir=None):
+        if self.ready_codes:
+            return self.ready_codes.pop(0)
+        return 0
 
     def create_session_container(self, **kwargs):
+        self.created_kwargs.append(kwargs)
+        if kwargs.get("network") is not None:
+            self.container_networks_map[f"container-{kwargs['session_id']}"] = {kwargs["network"]}
         self.workspace_path = Path(kwargs["workspace_path"])
         container_id = f"container-{kwargs['session_id']}"
         self.containers[container_id] = {
